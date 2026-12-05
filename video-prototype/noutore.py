@@ -320,15 +320,32 @@ def load_voice(path):
     return data / peak * 0.85
 
 
+BANK_DIR = HERE / "voicebank"
+
+
+def bank_index_path(bank_dir, vset_name):
+    return Path(bank_dir) / vset_name / "index.json"
+
+
 class Voice:
-    def __init__(self, engine, vset_name, cache_dir):
+    """読み上げ. engine: voicevox(起動中のVOICEVOX) / bank(作りおきの音声) / openjtalk(仮の声)."""
+
+    def __init__(self, engine, vset_name, cache_dir, bank_dir=BANK_DIR):
         self.engine = engine
+        self.vset_name = vset_name
         self.vset = VOICE_SETS[vset_name]
         self.cache = cache_dir
         self.cache.mkdir(parents=True, exist_ok=True)
         self.ids = {k: v["id"] for k, v in self.vset.items()}
+        self.bank_dir = Path(bank_dir) / vset_name
         if engine == "voicevox":
             self._resolve_ids()
+        if engine == "bank":
+            idx = json.loads(bank_index_path(bank_dir, vset_name).read_text(encoding="utf-8"))
+            if idx.get("voice") != self.vset:
+                print(f"[voice] 注意: 音声バンク({vset_name})を作ったあとに声の設定が変わっています。"
+                      "Macで --make-bank をやり直してください")
+            self.bank = idx["lines"]
 
     def _resolve_ids(self):
         try:
@@ -344,6 +361,20 @@ class Voice:
                             self.ids[key] = st["id"]
 
     def say(self, key, text):
+        if self.engine == "bank":
+            name = self.bank.get(f"{key}|{text}")
+            if not name:
+                raise SystemExit(f"音声バンクにないセリフです: {key}「{text}」\n"
+                                 "→ Macで VOICEVOX を起動して python3 noutore.py --make-bank をやり直してください")
+            out = self.cache / (Path(name).stem + ".wav")
+            if not out.exists():
+                subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(self.bank_dir / name),
+                                "-ac", "1", "-ar", str(RATE), str(out)], check=True)
+            return load_voice(out)
+        return load_voice(self.synth(key, text))
+
+    def synth(self, key, text):
+        """VOICEVOX(か Open JTalk)で読み上げて、wav のパスを返す(前後の無音は切らない)."""
         v = self.vset[key]
         sig = json.dumps([self.engine, self.ids[key], v, text], ensure_ascii=False)
         out = self.cache / (hashlib.sha1(sig.encode()).hexdigest()[:16] + ".wav")
@@ -364,15 +395,61 @@ class Voice:
                     out.write_bytes(r.read())
             else:
                 bv.tts_openjtalk(text, bv.SPEAKERS[key]["ojt"], out, speed=v["speed"] * OJT_SPEEDUP)
-        return load_voice(out)
+        return out
 
 
 # ---------------------------------------------------------------------------
 # 問題の形式ごとの盤面
-#   共通: q_lines(画面の問題文) q_tts(読み上げ) ans_tts banner hint_text title key
+#   共通: q_lines(画面の問題文) q_tts(読み上げ) ans_parts(答えの読み上げ。1つずつ) flip_mode
+#         banner hint_text title key
 #         n_flips(答えを光らせる回数) draw(img, t, T)
 # ---------------------------------------------------------------------------
 NUM_KANA = {2: "ふたつ", 3: "みっつ", 4: "よっつ", 5: "いつつ", 6: "むっつ"}
+LETTER_TTS = ["エー、", "ビー、", "シー、", "ディー、"]
+
+
+# --- セリフの文面。盤面と音声バンク(all_lines)の両方がここを使う ---
+def grid_q_tts(n, diagonal):
+    if diagonal:
+        return f"都道府県が、{NUM_KANA[n]}、かくれてる！ ななめもあるよ！"
+    return f"この中に、都道府県が、{NUM_KANA[n]}、かくれているよ！"
+
+
+def anagram_q_tts(level):
+    return {1: "ならべかえると、都道府県になるよ！",
+            2: "ならべかえると、都道府県になるよ。いちもじ、あまるよ！",
+            3: "都道府県が、ふたつ、まざってるよ！"}[level]
+
+
+def capital_q_tts(p, reverse):
+    if reverse:
+        return f"{p.capital_reading}しは、なにけんの、けんちょうしょざいち？"
+    office_tts = "どうちょう" if p.suffix == "" else "けんちょう"
+    return f"{p.reading}{nd.SUFFIX_READING[p.suffix]}の、{office_tts}しょざいちは？"
+
+
+def initial_q_tts(mode, ch, n=None):
+    if mode in ("head", "tail"):
+        num = {2: "に", 3: "さん", 4: "よん", 5: "ご", 6: "ろく"}[n]
+        verb = "から始まる" if mode == "head" else "で終わる"
+        return f"{ch}、{verb}、{num}もじの、都道府県は？"
+    if mode == "kanji":
+        return f"{nd.KANJI_READ[ch]}、という漢字がつく、都道府県。ぜんぶいえるかな？"
+    if mode == "head_any":
+        return f"{ch}、からはじまる、都道府県。ぜんぶいえるかな？"
+    return f"{ch}、でおわる、都道府県。ぜんぶいえるかな？"
+
+
+def part_reading(p):          # 答えの読み上げ(1つずつ、マスが光るのと同時に読む)
+    return f"{p.reading}！"
+
+
+def part_capital(p):
+    return f"{p.capital_reading}し！"
+
+
+def part_pref(p):
+    return f"{p.reading}{nd.SUFFIX_READING[p.suffix]}！"
 
 
 def level_setup(board, kind, level):
@@ -436,12 +513,13 @@ class GridBoard:
         if self.diagonal:
             self.q_lines = [[("都道府県が ", INK), (f"{n}つ", PINK), (" かくれてる！", INK)],
                             [("ななめ", PINK), (" もあるよ", INK)]]
-            self.q_tts = f"都道府県が、{NUM_KANA[n]}、かくれてる！ ななめもあるよ！"
+            self.q_tts = grid_q_tts(n, True)
         else:
             self.q_lines = [[("この中に ", INK), ("都道府県", PINK), ("が", INK)],
                             [(f"{n}つ", PINK), (" かくれているよ！", INK)]]
-            self.q_tts = f"この中に、都道府県が、{NUM_KANA[n]}、かくれているよ！"
-        self.ans_tts = "、".join(p.reading for p, _ in self.answers) + "！"
+            self.q_tts = grid_q_tts(n, False)
+        self.ans_parts = [part_reading(p) for p, _ in self.answers]
+        self.flip_mode = "each"
         self.banner = "・".join(names)
         self.hint_text = f"ヒント：「{self.grid[r0][c0]}」に注目！"
         self.n_flips = n
@@ -570,12 +648,13 @@ class AnagramBoard:
         if extra:
             self.q_lines = [[("ならべかえると ", INK), ("都道府県", SKY)],
                             [("1文字", PINK), (" あまるよ！", INK)]]
-            self.q_tts = "ならべかえると、都道府県になるよ。いちもじ、あまるよ！"
+            self.q_tts = anagram_q_tts(2)
         else:
             self.q_lines = [[("ならべかえると", INK)],
                             [("都道府県", SKY), ("になるよ！", INK)]]
-            self.q_tts = "ならべかえると、都道府県になるよ！"
-        self.ans_tts = rd + "！"
+            self.q_tts = anagram_q_tts(1)
+        self.ans_parts = [part_reading(pref)]
+        self.flip_mode = "slide"
         self.banner = None          # 答えは盤面に大きく出す
         self.hint_text = f"ヒント：さいしょは「{rd[0]}」"
         self.n_flips = 1
@@ -616,8 +695,9 @@ class AnagramBoard:
         self.key = "anagram2:" + ",".join(sorted((p.name, q.name)))
         self.q_lines = [[("都道府県が ", INK), ("2つ", PINK)],
                         [("まざってるよ！", INK)]]
-        self.q_tts = "都道府県が、ふたつ、まざってるよ！"
-        self.ans_tts = f"{p.reading}と、{q.reading}！"
+        self.q_tts = anagram_q_tts(3)
+        self.ans_parts = [part_reading(p), part_reading(q)]
+        self.flip_mode = "slide"
         self.banner_segs = [(p.name + p.suffix, SKY), ("・", INK), (q.name + q.suffix, PINK)]
         self.banner = p.name + p.suffix + "・" + q.name + q.suffix
         self.hint_text = f"ヒント：1つは「{p.reading[0]}」から"
@@ -705,22 +785,21 @@ class CapitalBoard:
             self.spr[(i, "correct")] = self.button(letters[i], label, MINT, WHITE, WHITE, MINT)
             self.spr[(i, "wrong")] = self.button(letters[i], label, GRAY, GRAY_TEXT, GRAY_TEXT)
         office = "道庁" if p.suffix == "" else "県庁"
-        office_tts = "どうちょう" if p.suffix == "" else "けんちょう"
-        letter_tts = ["エー", "ビー", "シー", "ディー"][self.correct]
+        self.flip_mode = "second"         # 「エー、」のあと、市の名前を読むところで光る
         self.office = office
         if self.reverse:
             self.key = f"capital3:{p.name}"
             self.q_lines = [[(f"{p.capital}市", MINT), ("は", INK)],
                             [("何県の", INK), ("県庁所在地", INK), ("？", INK)]]
-            self.q_tts = f"{p.capital_reading}しは、なにけんの、けんちょうしょざいち？"
-            self.ans_tts = f"{letter_tts}、{p.reading}{nd.SUFFIX_READING[p.suffix]}！"
+            self.q_tts = capital_q_tts(p, True)
+            self.ans_parts = [LETTER_TTS[self.correct], part_pref(p)]
             self.banner = f"{p.capital}市は{p.name}{p.suffix}"
         else:
             self.key = f"capital:{p.name}"
             self.q_lines = [[(f"{p.name}{p.suffix}", MINT), ("の", INK)],
                             [(f"{office}所在地", INK), ("は？", INK)]]
-            self.q_tts = f"{p.reading}{nd.SUFFIX_READING[p.suffix]}の、{office_tts}しょざいちは？"
-            self.ans_tts = f"{letter_tts}、{p.capital_reading}し！"
+            self.q_tts = capital_q_tts(p, False)
+            self.ans_parts = [LETTER_TTS[self.correct], part_capital(p)]
             self.banner = f"{p.capital}市（{p.capital_reading}し）"
         self.hint_text = "ヒント：1つ消すよ！"
         self.n_flips = 1
@@ -795,7 +874,8 @@ class InitialBoard:
         self.cards = [self.card(p, ANSWER_COLORS[i % len(ANSWER_COLORS)]) for i, p in enumerate(self.answers)]
         self.count_spr = pill_sprite(f"答えは {len(self.answers)}つ！", 50, YELLOW, INK)
         self.reveal_spr = pill_sprite("正解は…", 50, YELLOW, INK)
-        self.ans_tts = "、".join(p.reading for p in self.answers) + "！"
+        self.ans_parts = [part_reading(p) for p in self.answers]
+        self.flip_mode = "each"
         self.banner = None
         self.n_flips = len(self.answers)
 
@@ -813,9 +893,7 @@ class InitialBoard:
         self.key = f"initial:{pos}{self.ch}{self.n}"
         self.q_lines = [[("「", INK), (self.ch, PURPLE), (f"」{word}", INK)],
                         [(f"{self.n}文字の", INK), ("都道府県", PURPLE), ("は？", INK)]]
-        num = {2: "に", 3: "さん", 4: "よん", 5: "ご", 6: "ろく"}[self.n]
-        verb = "から始まる" if pos == "head" else "で終わる"
-        self.q_tts = f"{self.ch}、{verb}、{num}もじの、都道府県は？"
+        self.q_tts = initial_q_tts(pos, self.ch, self.n)
         idx = 1 if pos == "head" else self.n - 2
         hint_chars = sorted({p.reading[idx] for p in self.answers})
         self.hint_text = f"ヒント：{'2' if pos == 'head' else str(self.n - 1)}文字目は「{'・'.join(hint_chars)}」"
@@ -831,15 +909,8 @@ class InitialBoard:
         self.key = f"initial:{mode}{ch}"
         self.q_lines = [[("「", INK), (ch, PURPLE), (f"」{word}", INK)],
                         [("都道府県", PURPLE), (" ぜんぶ言える？", INK)]]
-        if mode == "kanji":
-            self.q_tts = f"{nd.KANJI_READ[ch]}、という漢字がつく、都道府県。ぜんぶいえるかな？"
-            self.label = "漢字クイズ"
-        elif mode == "head_any":
-            self.q_tts = f"{ch}、からはじまる、都道府県。ぜんぶいえるかな？"
-            self.label = "頭文字クイズ"
-        else:
-            self.q_tts = f"{ch}、でおわる、都道府県。ぜんぶいえるかな？"
-            self.label = "都道府県クイズ"
+        self.q_tts = initial_q_tts(mode, ch)
+        self.label = {"kanji": "漢字クイズ", "head_any": "頭文字クイズ"}.get(mode, "都道府県クイズ")
         # ヒント: 思い出しにくそうな1つの出だしを見せる(「山」なら「和歌…」)
         pick = rng.choice(self.answers)
         if mode == "kanji":
@@ -910,6 +981,59 @@ CTA_LINES = [   # (読み上げ, 画面の大きい文字, 画面の小さい文
     ("わかったら、すごい！", [("わかったら", INK), ("すごい！", PINK)], "何秒だったか教えてね"),
 ]
 
+def all_lines():
+    """動画に出てくる可能性のあるセリフを全部並べる. 返り値: {(話者, 文), ...}."""
+    noa, mei = set(), set()
+    for n, diag in ((3, False), (4, False), (4, True)):
+        noa.add(grid_q_tts(n, diag))
+    for lv in (1, 2, 3):
+        noa.add(anagram_q_tts(lv))
+    for p in nd.CAPITAL_QUIZ:
+        noa.add(capital_q_tts(p, False))
+        mei.add(part_capital(p))
+    for name in nd.CAPITAL_HARD:
+        p = nd.BY_NAME[name]
+        noa.add(capital_q_tts(p, True))
+        mei.add(part_pref(p))
+    for pos, ch, n, _ in nd.initial_patterns():
+        noa.add(initial_q_tts(pos, ch, n))
+    for mode, ch, _ in nd.free_patterns(3, 6):
+        noa.add(initial_q_tts(mode, ch))
+    for tts, _, _ in CTA_LINES:
+        noa.add(tts)
+    mei.update(["ヒント！"], REVEAL_LINES, LETTER_TTS)
+    for p in nd.PREFS:
+        mei.add(part_reading(p))
+    return {("noa", t) for t in noa} | {("mei", t) for t in mei}
+
+
+def make_bank(engine, vset_name, bank_dir=BANK_DIR, cache_dir=None):
+    """全部のセリフを読み上げて voicebank/<声のセット>/ に保存する(Macで1回だけ)."""
+    voice = Voice(engine, vset_name, Path(cache_dir or (HERE / "build" / "noutore" / "_tts")))
+    out_dir = Path(bank_dir) / vset_name
+    out_dir.mkdir(parents=True, exist_ok=True)
+    lines = sorted(all_lines())
+    index = {}
+    for i, (key, text) in enumerate(lines):
+        wav = voice.synth(key, text)
+        name = hashlib.sha1(f"{key}|{text}".encode()).hexdigest()[:12] + ".flac"
+        if not (out_dir / name).exists():
+            # VOICEVOX はもともと24kHz。それ以上は容量が増えるだけなので24kHzで保存する
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(wav), "-ac", "1", "-ar", "24000",
+                            str(out_dir / name)], check=True)
+        index[f"{key}|{text}"] = name
+        if (i + 1) % 40 == 0:
+            print(f"  {i + 1}/{len(lines)}")
+    keep = set(index.values())
+    for f in out_dir.glob("*.flac"):         # もう使わないセリフは消す
+        if f.name not in keep:
+            f.unlink()
+    meta = {"engine": engine, "voice": VOICE_SETS[vset_name], "lines": index}
+    bank_index_path(bank_dir, vset_name).write_text(
+        json.dumps(meta, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+    print(f"[bank] 声のセット{vset_name}: {len(index)}個のセリフ → {out_dir}")
+
+
 BOARDS = {"grid": GridBoard, "anagram": AnagramBoard, "capital": CapitalBoard, "initial": InitialBoard}
 
 
@@ -929,20 +1053,28 @@ def char_sprite(key, face, m, blink):
 
 def plan_timeline(board, clips, count):
     """読み上げの長さから、各イベントの時刻を決める."""
-    dur = {k: len(v) / RATE for k, v in clips.items()}
+    dur = {k: (len(v) / RATE if k != "ans" else [len(c) / RATE for c in v]) for k, v in clips.items()}
     T = {"q": 0.12}
     T["count"] = max(T["q"] + dur["q"] + 0.25, 1.6)
     T["count_end"] = T["count"] + count
     T["hint"] = T["count"] + count * board.hint_at
     T["reveal"] = T["count_end"]
     T["ans0"] = T["reveal"] + dur["reveal"] + 0.08
-    n = board.n_flips
-    if board.kind == "anagram":
-        T["flip"] = [T["ans0"] + 0.72]
-    else:
-        gap = min(0.5, max(0.3, dur["ans"] / max(1, n)))
-        T["flip"] = [T["ans0"] + 0.05 + i * gap for i in range(n)]
-    T["cta"] = max(T["ans0"] + dur["ans"], T["flip"][-1] + 0.45) + 0.3
+    # 答えの声: 並べ替えは文字が着地してから。それ以外はすぐ。1つずつ間をあけて読む
+    t = T["ans0"] + (0.72 if board.flip_mode == "slide" else 0.0)
+    starts = []
+    for d in dur["ans"]:
+        starts.append(t)
+        t += max(d + 0.1, 0.5)
+    T["ans_starts"] = starts
+    if board.flip_mode == "each":          # 1つ読むごとに1つ光る
+        T["flip"] = list(starts)
+    elif board.flip_mode == "second":      # 「エー、」→ 名前のところで光る
+        T["flip"] = [starts[-1]]
+    else:                                  # 並べ替え: 着地したら光る
+        T["flip"] = [starts[0]]
+    ans_end = starts[-1] + dur["ans"][-1]
+    T["cta"] = max(ans_end, T["flip"][-1] + 0.45) + 0.3
     T["total"] = T["cta"] + dur["cta"] + 0.65
     T["dur"] = dur
     return T
@@ -952,16 +1084,18 @@ def build_audio(clips, T, count, use_bgm):
     n = int(T["total"] * RATE) + 1
     voice = np.zeros(n, np.float32)
     owners = {"q": "noa", "hint": "mei", "reveal": "mei", "ans": "mei", "cta": "noa"}
-    starts = {"q": T["q"], "hint": T["hint"], "reveal": T["reveal"], "ans": T["ans0"], "cta": T["cta"]}
+    starts = {"q": T["q"], "hint": T["hint"], "reveal": T["reveal"], "cta": T["cta"]}
     env = {"noa": np.zeros(int(T["total"] * FPS) + 2, np.float32),
            "mei": np.zeros(int(T["total"] * FPS) + 2, np.float32)}
-    for k, clip in clips.items():
-        st = int(starts[k] * RATE)
+    placed = [(k, starts[k], clip) for k, clip in clips.items() if k != "ans"]
+    placed += [("ans", st_, clip) for st_, clip in zip(T["ans_starts"], clips["ans"])]
+    for k, at, clip in placed:
+        st = int(at * RATE)
         seg = clip[: max(0, n - st)]
         voice[st:st + len(seg)] += seg * VOICE_GAIN
         # 口パク用: フレームごとの音量
         step = RATE / FPS
-        f0 = int(starts[k] * FPS)
+        f0 = int(at * FPS)
         loud = []
         for i in range(int(len(clip) / step)):
             chunk = clip[int(i * step):int((i + 1) * step)]
@@ -1056,7 +1190,7 @@ class Short:
             "q": voice.say("noa", board.q_tts),
             "hint": voice.say("mei", "ヒント！"),
             "reveal": voice.say("mei", pick.choice(REVEAL_LINES)),
-            "ans": voice.say("mei", board.ans_tts),
+            "ans": [voice.say("mei", part) for part in board.ans_parts],
             "cta": voice.say("noa", cta_tts),
         }
         self.T = plan_timeline(board, clips, self.count)
@@ -1208,6 +1342,9 @@ DESCRIPTION = """毎日7時・12時・18時に、10秒でできる頭の体操�
 #脳トレ #都道府県クイズ #頭の体操 #クイズ"""
 
 
+TAGS = ["脳トレ", "クイズ", "都道府県クイズ", "頭の体操", "脳活", "ひらめき", "都道府県"]
+
+
 def load_state():
     if STATE_FILE.exists():
         return json.loads(STATE_FILE.read_text(encoding="utf-8"))
@@ -1228,16 +1365,34 @@ def main():
                     help="むずかしさ(1=かんたん 2=ふつう 3=むずかしい)。省略時は時間帯ごと(7時・12時=2、18時=3)")
     ap.add_argument("--voice", choices=list(VOICE_SETS), default="A")
     ap.add_argument("--no-bgm", action="store_true")
-    ap.add_argument("--engine", choices=["auto", "voicevox", "openjtalk"], default="auto")
+    ap.add_argument("--engine", choices=["auto", "voicevox", "bank", "openjtalk"], default="auto",
+                    help="auto: VOICEVOXが起動していれば使う → なければ作りおきの音声(voicebank) → 仮の声")
+    ap.add_argument("--make-bank", action="store_true",
+                    help="全部のセリフをVOICEVOXで読み上げて voicebank/ に保存する(Macで1回だけ)")
+    ap.add_argument("--bank-dir", default=str(BANK_DIR), help=argparse.SUPPRESS)
     ap.add_argument("--out", default=str(HERE / "build" / "noutore"))
     args = ap.parse_args()
 
     engine = args.engine
     if engine == "auto":
-        engine = "voicevox" if bv.voicevox_available() else "openjtalk"
-    print(f"[voice] {engine} / セット{args.voice}" + ("" if engine == "voicevox" else
-          "  ※VOICEVOXが起動していないので仮の声です。本番はVOICEVOXを起動してから実行"))
-    voice = Voice(engine, args.voice, Path(args.out) / "_tts")
+        if bv.voicevox_available():
+            engine = "voicevox"
+        elif bank_index_path(args.bank_dir, args.voice).exists():
+            engine = "bank"
+        else:
+            engine = "openjtalk"
+    if args.make_bank:
+        if engine != "voicevox" and args.engine != "openjtalk":
+            raise SystemExit("VOICEVOXが起動していません。VOICEVOXを起動してからもう一度実行してください")
+        for vs in ([args.voice] if args.voice != "A" else list(VOICE_SETS)):
+            make_bank(engine, vs, args.bank_dir)
+        print("\n次に、作った音声をGitHubに送ってください:\n"
+              "  git add voicebank && git commit -m \"音声バンクを追加\" && git push")
+        return
+    note = {"voicevox": "", "bank": "  (作りおきのVOICEVOX音声)",
+            "openjtalk": "  ※VOICEVOXが起動していないので仮の声です。本番はVOICEVOXを起動してから実行"}[engine]
+    print(f"[voice] {engine} / セット{args.voice}{note}")
+    voice = Voice(engine, args.voice, Path(args.out) / "_tts", args.bank_dir)
 
     state = load_state()
     used = set(state["used"])
@@ -1264,6 +1419,7 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
 
     lines = []
+    schedule = []
     no = state["next_no"]
     for i, (when, kind, level) in enumerate(plan):
         seed = f"{no}-{kind}-{level}-{len(used)}"
@@ -1276,6 +1432,10 @@ def main():
         short.render(mp4, out_dir / "_audio.wav")
         print(f"[{i + 1}/{len(plan)}] {short.T['total']:.1f}秒  {title}")
         lines.append(f"{when or '見本'}  {'★' * level}  {title}")
+        if when:
+            day, hm = when.split()
+            schedule.append({"file": mp4.name, "title": title, "publishAt": f"{day}T{hm}:00+09:00",
+                             "kind": kind, "level": level, "no": no})
         if not args.sample:
             used.add(board.key)
             state["kind_count"][kind] = kcount
@@ -1292,6 +1452,11 @@ def main():
         "  設定 → アップロード動画のデフォルト設定 → 説明 に貼る）", "",
         DESCRIPTION.format(credits=CREDITS)]
     (out_dir / "アップロード手順.txt").write_text("\n".join(guide) + "\n", encoding="utf-8")
+    if schedule:
+        (out_dir / "schedule.json").write_text(json.dumps({
+            "description": DESCRIPTION.format(credits=CREDITS),
+            "tags": TAGS,
+            "videos": schedule}, ensure_ascii=False, indent=1), encoding="utf-8")
     print(f"[done] {out_dir}")
 
 
